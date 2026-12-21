@@ -8,3 +8,5 @@ model/assets/
 *.stl
 *.part
 *.urdf
+build/
+.vscode/
