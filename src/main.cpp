@@ -1,486 +1,574 @@
 #include <iostream>
+#include <fstream>
 #include <iomanip>
-#include <cmath>
-#include <cstring>
+#include <sstream>
 #include <string>
-#include <array>
-#include <vector>
+#include <cstring>
+#include <cmath>
+#include <chrono>
 #include <algorithm>
 #include <GLFW/glfw3.h>
 #include <mujoco/mujoco.h>
 
-mjModel* m = nullptr;
-mjData* d = nullptr;
-mjvCamera cam;
-mjvOption opt;
-mjvScene scn;
-mjrContext con;
+#include "arm_model.hpp"
+#include "controllers.hpp"
+#include "rrt_planner.hpp"
+#include "vision_detector.hpp"
+#include "pick_place_fsm.hpp"
 
-bool button_left = false;
-bool button_middle = false;
-bool button_right = false;
-double lastx = 0, lasty = 0;
+using namespace so101;
 
-void mouse_button(GLFWwindow* window, int button, int act, int mods) {
-    button_left = (glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS);
-    button_middle = (glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_MIDDLE) == GLFW_PRESS);
-    button_right = (glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS);
-    glfwGetCursorPos(window, &lastx, &lasty);
+namespace {
+
+mjModel* g_m = nullptr;
+mjData* g_d = nullptr;
+mjvCamera g_cam;
+mjvOption g_opt;
+mjvScene g_scn;
+mjrContext g_con;
+
+bool g_btn_left = false;
+bool g_btn_middle = false;
+bool g_btn_right = false;
+double g_lastx = 0.0, g_lasty = 0.0;
+
+ControlMode g_mode = ControlMode::QP_OSC;
+bool g_use_rrt = true;
+bool g_use_vision = true;
+bool g_request_reset = false;
+
+const char* modeName(ControlMode m) {
+    switch (m) {
+        case ControlMode::QP_OSC:       return "QP-OSC (ADMM QP + CBF/Vel/Torque Constraints)";
+        case ControlMode::OSC:          return "OSC (Khatib Impedance + NullSpace + Dynamics FF)";
+        case ControlMode::PURE_PD:      return "PURE_PD (No Dynamics FF Baseline)";
+        case ControlMode::GRAVITY_COMP: return "GRAVITY_COMP (Zero-G Free Float)";
+    }
+    return "UNKNOWN";
+}
+
+void mouse_button(GLFWwindow* window, int /*button*/, int /*act*/, int /*mods*/) {
+    g_btn_left   = (glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_LEFT)   == GLFW_PRESS);
+    g_btn_middle = (glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_MIDDLE) == GLFW_PRESS);
+    g_btn_right  = (glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_RIGHT)  == GLFW_PRESS);
+    glfwGetCursorPos(window, &g_lastx, &g_lasty);
 }
 
 void mouse_move(GLFWwindow* window, double xpos, double ypos) {
-    if (!button_left && !button_middle && !button_right) return;
-    double dx = xpos - lastx, dy = ypos - lasty;
-    lastx = xpos; lasty = ypos;
+    if (!g_btn_left && !g_btn_middle && !g_btn_right) return;
+    double dx = xpos - g_lastx, dy = ypos - g_lasty;
+    g_lastx = xpos; g_lasty = ypos;
 
-    int width, height;
+    int width = 0, height = 0;
     glfwGetWindowSize(window, &width, &height);
     if (height <= 0) return;
-    bool mod_shift = (glfwGetKey(window, GLFW_KEY_LEFT_SHIFT) == GLFW_PRESS ||
+
+    bool mod_shift = (glfwGetKey(window, GLFW_KEY_LEFT_SHIFT)  == GLFW_PRESS ||
                       glfwGetKey(window, GLFW_KEY_RIGHT_SHIFT) == GLFW_PRESS);
 
     mjtMouse action;
-    if (button_right)
+    if (g_btn_right)
         action = mod_shift ? mjMOUSE_MOVE_H : mjMOUSE_MOVE_V;
-    else if (button_left)
+    else if (g_btn_left)
         action = mod_shift ? mjMOUSE_ROTATE_H : mjMOUSE_ROTATE_V;
     else
         action = mjMOUSE_ZOOM;
 
-    // MuJoCo 4.2.0 签名：5 个参数
-    mjv_moveCamera(m, action, dx / height, dy / height, &cam);
+    mjv_moveCamera(g_m, action, dx / height, dy / height, &g_cam);
 }
 
-void scroll(GLFWwindow* window, double xoffset, double yoffset) {
-    mjv_moveCamera(m, mjMOUSE_ZOOM, 0, -0.05 * yoffset, &cam);
+void scroll(GLFWwindow* /*window*/, double /*xoffset*/, double yoffset) {
+    mjv_moveCamera(g_m, mjMOUSE_ZOOM, 0, -0.05 * yoffset, &g_cam);
 }
 
-// 5x5 线性方程组求解（带列主元高斯消元，用于 5-DoF 阻尼最小二乘 IK）
-bool solve5x5(double A[5][5], const double b[5], double x[5]) {
-    double M[5][6];
-    for (int i = 0; i < 5; ++i) {
-        for (int j = 0; j < 5; ++j) M[i][j] = A[i][j];
-        M[i][5] = b[i];
+void keyboard(GLFWwindow* window, int key, int /*scancode*/, int act, int /*mods*/) {
+    if (act != GLFW_PRESS) return;
+    if (key == GLFW_KEY_1) {
+        g_mode = ControlMode::QP_OSC;
+        std::cout << "[Mode] Switched to " << modeName(g_mode) << std::endl;
+    } else if (key == GLFW_KEY_2) {
+        g_mode = ControlMode::OSC;
+        std::cout << "[Mode] Switched to " << modeName(g_mode) << std::endl;
+    } else if (key == GLFW_KEY_3) {
+        g_mode = ControlMode::PURE_PD;
+        std::cout << "[Mode] Switched to " << modeName(g_mode) << std::endl;
+    } else if (key == GLFW_KEY_4) {
+        g_mode = ControlMode::GRAVITY_COMP;
+        std::cout << "[Mode] Switched to " << modeName(g_mode) << std::endl;
+    } else if (key == GLFW_KEY_O) {
+        g_use_rrt = !g_use_rrt;
+        g_request_reset = true;
+        std::cout << "[Planner] RRT-Connect Avoidance = " << (g_use_rrt ? "ON" : "OFF (Direct Line)") << "\n";
+    } else if (key == GLFW_KEY_V) {
+        g_use_vision = !g_use_vision;
+        g_request_reset = true;
+        std::cout << "[Perception] Mode = " << (g_use_vision ? "Eye-in-Hand RGB-D Vision" : "Ground Truth") << "\n";
+    } else if (key == GLFW_KEY_R) {
+        g_request_reset = true;
+    } else if (key == GLFW_KEY_ESCAPE) {
+        glfwSetWindowShouldClose(window, GLFW_TRUE);
     }
-    for (int col = 0; col < 5; ++col) {
-        int pivot = col;
-        double maxv = std::fabs(M[col][col]);
-        for (int r = col + 1; r < 5; ++r) {
-            if (std::fabs(M[r][col]) > maxv) {
-                maxv = std::fabs(M[r][col]);
-                pivot = r;
-            }
-        }
-        if (maxv < 1e-12) return false;
-        if (pivot != col) {
-            for (int k = col; k < 6; ++k) std::swap(M[col][k], M[pivot][k]);
-        }
-        for (int r = col + 1; r < 5; ++r) {
-            double f = M[r][col] / M[col][col];
-            for (int k = col; k < 6; ++k) M[r][k] -= f * M[col][k];
-        }
-    }
-    for (int i = 4; i >= 0; --i) {
-        double sum = M[i][5];
-        for (int k = i + 1; k < 5; ++k) sum -= M[i][k] * x[k];
-        x[i] = sum / M[i][i];
-    }
-    return true;
 }
 
-struct ArmIndices {
-    int jnt[6];
-    int qpos[6];
-    int dof[6];
-    int act[6];
+void renderPlannedPath(mjvScene* scn, const std::vector<Vec3>& pts) {
+    if (pts.size() < 2) return;
+    const float rgba[4] = {0.0f, 0.92f, 1.0f, 0.9f};
+    for (size_t i = 0; i + 1 < pts.size(); ++i) {
+        if (scn->ngeom >= scn->maxgeom) break;
+        mjvGeom* geom = scn->geoms + scn->ngeom;
+        mjv_initGeom(geom, mjGEOM_CAPSULE, nullptr, nullptr, nullptr, rgba);
+        mjtNum p0[3] = {pts[i].x(), pts[i].y(), pts[i].z()};
+        mjtNum p1[3] = {pts[i + 1].x(), pts[i + 1].y(), pts[i + 1].z()};
+        mjv_connector(geom, mjGEOM_CAPSULE, 0.0025, p0, p1);
+        geom->category = mjCAT_DECOR;
+        scn->ngeom++;
+    }
+}
+
+struct BenchmarkResult {
+    ControlMode mode;
+    bool use_rrt = true;
+    double pos_rmse_mm = 0.0;
+    double max_pos_err_mm = 0.0;
+    double max_tau_nm = 0.0;
+    double avg_step_us = 0.0;
+    double avg_qp_iters = 0.0;
+    double plan_ms = 0.0;
+    int obs_collisions = 0;
+    double max_cube_z = 0.0;
+    double final_cube_z = 0.0;
+    double final_xy_err_mm = 0.0;
+    bool on_platform = false;
 };
 
-bool resolveArmIndices(const mjModel* model, ArmIndices& idx) {
-    const char* names[6] = {
-        "shoulder_pan", "shoulder_lift", "elbow_flex",
-        "wrist_flex", "wrist_roll", "gripper"
-    };
-    for (int i = 0; i < 6; ++i) {
-        idx.jnt[i] = mj_name2id(model, mjOBJ_JOINT, names[i]);
-        idx.act[i] = mj_name2id(model, mjOBJ_ACTUATOR, names[i]);
-        if (idx.jnt[i] < 0 || idx.act[i] < 0) {
-            std::cerr << "Missing joint or actuator: " << names[i] << std::endl;
-            return false;
-        }
-        idx.qpos[i] = model->jnt_qposadr[idx.jnt[i]];
-        idx.dof[i] = model->jnt_dofadr[idx.jnt[i]];
-    }
-    return true;
-}
-
-struct IKErrors {
-    double pos_err;
-    double rot_err;
-};
-
-// 基于夹持中心 site 的带姿态约束 DLS 逆运动学（位置 + 夹爪垂直向下 + 腕部滚转正则化）
-IKErrors solveSiteIKStep(
-    int ee_site_id,
-    const ArmIndices& idx,
-    const double target_pos[3],
-    double desired_roll,
-    double q_cmd[6],
-    double gain = 0.25,
-    double max_step = 0.008
+BenchmarkResult runHeadlessEpisode(
+    mjModel* m,
+    ControlMode mode,
+    bool use_rrt,
+    const std::string& csv_path,
+    bool verbose
 ) {
-    const double* ee_pos = d->site_xpos + 3 * ee_site_id;
-    const double* R = d->site_xmat + 9 * ee_site_id; // row-major 3x3
+    mjData* d = mj_makeData(m);
+    ArmModel arm;
+    arm.init(m, "grasp_center");
 
-    double e_pos[3] = {
-        target_pos[0] - ee_pos[0],
-        target_pos[1] - ee_pos[1],
-        target_pos[2] - ee_pos[2]
-    };
-
-    // grasp_center 局部 -Z 为夹爪指向方向（取旋转矩阵第 3 列取反）
-    double z_cur[3] = {-R[2], -R[5], -R[8]};
-    const double z_des[3] = {0.0, 0.0, -1.0}; // 期望夹爪垂直向下
-
-    // 旋转轴角误差：e_rot = z_cur x z_des，使 dtheta = jacr * dq 将 z_cur 转向 z_des
-    double e_rot[3] = {
-        z_cur[1] * z_des[2] - z_cur[2] * z_des[1],
-        z_cur[2] * z_des[0] - z_cur[0] * z_des[2],
-        z_cur[0] * z_des[1] - z_cur[1] * z_des[0]
-    };
-
-    IKErrors errs;
-    errs.pos_err = std::sqrt(e_pos[0]*e_pos[0] + e_pos[1]*e_pos[1] + e_pos[2]*e_pos[2]);
-    errs.rot_err = std::sqrt(e_rot[0]*e_rot[0] + e_rot[1]*e_rot[1] + e_rot[2]*e_rot[2]);
-
-    std::vector<double> jacp(3 * m->nv, 0.0);
-    std::vector<double> jacr(3 * m->nv, 0.0);
-    mj_jacSite(m, d, jacp.data(), jacr.data(), ee_site_id);
-
-    const double w_rot = 0.12;
-    double J[6][5];
-    for (int c = 0; c < 5; ++c) {
-        int dof_c = idx.dof[c];
-        for (int r = 0; r < 3; ++r) {
-            J[r][c] = jacp[r * m->nv + dof_c];
-            J[3 + r][c] = w_rot * jacr[r * m->nv + dof_c];
-        }
-    }
-
-    double err[6] = {
-        e_pos[0], e_pos[1], e_pos[2],
-        w_rot * e_rot[0], w_rot * e_rot[1], w_rot * e_rot[2]
-    };
-
-    // 构造 5x5 正规方程 (J^T J + lambda^2 I) dq = J^T err
-    const double lambda = 0.04;
-    double H[5][5] = {{0}};
-    double g[5] = {0};
-    for (int i = 0; i < 5; ++i) {
-        for (int j = 0; j < 5; ++j) {
-            double s = 0.0;
-            for (int r = 0; r < 6; ++r) s += J[r][i] * J[r][j];
-            H[i][j] = s;
-        }
-        H[i][i] += lambda * lambda;
-
-        double sg = 0.0;
-        for (int r = 0; r < 6; ++r) sg += J[r][i] * err[r];
-        g[i] = sg;
-    }
-
-    // 温和约束 wrist_roll（第 5 轴）保持在目标滚转角，避免相机和夹爪乱转
-    const double w_roll = 0.004;
-    H[4][4] += w_roll;
-    g[4] += w_roll * (desired_roll - d->qpos[idx.qpos[4]]);
-
-    double dq[5] = {0};
-    if (!solve5x5(H, g, dq)) return errs;
-
-    for (int c = 0; c < 5; ++c) {
-        double q_actual = d->qpos[idx.qpos[c]];
-        // 使用基于真实关节角的一阶平滑目标，避免高速积分引起的相位滞后振荡与饱和
-        double dq_clamped = dq[c];
-        if (dq_clamped > 0.08) dq_clamped = 0.08;
-        if (dq_clamped < -0.08) dq_clamped = -0.08;
-
-        double q_desired = q_actual + dq_clamped;
-        double delta = gain * (q_desired - q_cmd[c]);
-        if (delta > max_step) delta = max_step;
-        if (delta < -max_step) delta = -max_step;
-
-        double q_next = q_cmd[c] + delta;
-        double lo = m->jnt_range[2 * idx.jnt[c]];
-        double hi = m->jnt_range[2 * idx.jnt[c] + 1];
-        if (q_next < lo) q_next = lo;
-        if (q_next > hi) q_next = hi;
-        q_cmd[c] = q_next;
-    }
-    return errs;
-}
-
-struct PickPlaceController {
-    int state = 0;
-    double state_timer = 0.0;
-    bool grasp_latched = false;
-    double grasp_pos[3] = {0.22, 0.0, 0.015};
-    double goal_pos[3] = {0.15, -0.15, 0.015};
-
-    static const char* stateName(int s) {
-        switch (s) {
-            case 0: return "PRE_GRASP";
-            case 1: return "DESCEND";
-            case 2: return "CLOSE_GRIPPER";
-            case 3: return "LIFT";
-            case 4: return "MOVE_TO_GOAL";
-            case 5: return "LOWER_TO_GOAL";
-            case 6: return "OPEN_GRIPPER";
-            case 7: return "RETREAT";
-            default: return "DONE";
-        }
-    }
-
-    void step(int ee_site_id, int cube_id, int target_site_id, const ArmIndices& idx, double q_cmd[6], bool verbose = false) {
-        state_timer += m->opt.timestep;
-
-        if (target_site_id >= 0) {
-            goal_pos[0] = d->site_xpos[3 * target_site_id + 0];
-            goal_pos[1] = d->site_xpos[3 * target_site_id + 1];
-            goal_pos[2] = 0.015;
-        }
-
-        // 仅在预抓取初期（方块落稳后、尚未接触方块前）锁存方块世界坐标
-        if (state == 0 && cube_id >= 0 && (!grasp_latched || state_timer < 0.35)) {
-            grasp_pos[0] = d->xpos[3 * cube_id + 0];
-            grasp_pos[1] = d->xpos[3 * cube_id + 1];
-            grasp_pos[2] = d->xpos[3 * cube_id + 2];
-            grasp_latched = true;
-        }
-
-        const double hover_z = 0.095;       // 保证 wrist_flex 远离限位且姿态严格垂直
-        const double grasp_z = grasp_pos[2] + 0.001; // 对齐 3cm 方块中心（约 0.016m），指尖离地约 2-3mm
-        const double place_z = 0.022;
-        const double grip_open = 0.85;
-        const double grip_closed = 0.05;    // 3cm 方块卡在约 0.22 rad，0.05 提供温和稳定的夹紧力
-
-        double target[3] = {grasp_pos[0], grasp_pos[1], hover_z};
-        double grip_target = grip_open;
-        double max_step = 0.006;
-
-        switch (state) {
-            case 0: // 移动到方块正上方
-                target[0] = grasp_pos[0];
-                target[1] = grasp_pos[1];
-                target[2] = hover_z;
-                grip_target = grip_open;
-                break;
-            case 1: { // 垂直缓慢下降到方块抓取高度
-                double alpha = std::min(1.0, state_timer / 1.2);
-                target[0] = grasp_pos[0];
-                target[1] = grasp_pos[1];
-                target[2] = hover_z + alpha * (grasp_z - hover_z);
-                grip_target = grip_open;
-                max_step = 0.004;
-                break;
-            }
-            case 2: { // 保持位置并平滑闭爪
-                double alpha = std::min(1.0, state_timer / 0.6);
-                target[0] = grasp_pos[0];
-                target[1] = grasp_pos[1];
-                target[2] = grasp_z;
-                grip_target = grip_open + alpha * (grip_closed - grip_open);
-                max_step = 0.003;
-                break;
-            }
-            case 3: { // 垂直平稳抬起至固定安全高度（不再追踪实时 cube_pos）
-                double alpha = std::min(1.0, state_timer / 1.0);
-                target[0] = grasp_pos[0];
-                target[1] = grasp_pos[1];
-                target[2] = grasp_z + alpha * (hover_z - grasp_z);
-                grip_target = grip_closed;
-                max_step = 0.005;
-                break;
-            }
-            case 4: { // 平移至绿色目标区正上方
-                double alpha = std::min(1.0, state_timer / 1.5);
-                target[0] = grasp_pos[0] + alpha * (goal_pos[0] - grasp_pos[0]);
-                target[1] = grasp_pos[1] + alpha * (goal_pos[1] - grasp_pos[1]);
-                target[2] = hover_z;
-                grip_target = grip_closed;
-                max_step = 0.005;
-                break;
-            }
-            case 5: { // 垂直下降至放置高度
-                double alpha = std::min(1.0, state_timer / 1.0);
-                target[0] = goal_pos[0];
-                target[1] = goal_pos[1];
-                target[2] = hover_z + alpha * (place_z - hover_z);
-                grip_target = grip_closed;
-                max_step = 0.004;
-                break;
-            }
-            case 6: { // 平滑张爪释放方块
-                double alpha = std::min(1.0, state_timer / 0.4);
-                target[0] = goal_pos[0];
-                target[1] = goal_pos[1];
-                target[2] = place_z;
-                grip_target = grip_closed + alpha * (grip_open - grip_closed);
-                max_step = 0.003;
-                break;
-            }
-            case 7: // 抬起撤离
-            default: {
-                double alpha = std::min(1.0, state_timer / 0.8);
-                target[0] = goal_pos[0];
-                target[1] = goal_pos[1];
-                target[2] = place_z + alpha * (hover_z - place_z);
-                grip_target = grip_open;
-                max_step = 0.005;
-                break;
-            }
-        }
-
-        q_cmd[5] = grip_target;
-        IKErrors errs = solveSiteIKStep(ee_site_id, idx, target, 0.0, q_cmd, 0.15, max_step);
-
-        for (int j = 0; j < 6; ++j) {
-            d->ctrl[idx.act[j]] = q_cmd[j];
-        }
-
-        // 状态转移（基于收敛误差 + 最短驻留时间 + 超时保护）
-        int prev_state = state;
-        if (state == 0 && ((state_timer > 1.0 && errs.pos_err < 0.008 && errs.rot_err < 0.08) || state_timer > 2.5)) {
-            state = 1;
-        } else if (state == 1 && ((state_timer > 1.4 && errs.pos_err < 0.006) || state_timer > 2.2)) {
-            state = 2;
-        } else if (state == 2 && state_timer > 1.0) {
-            state = 3;
-        } else if (state == 3 && ((state_timer > 1.2 && errs.pos_err < 0.010) || state_timer > 2.2)) {
-            state = 4;
-        } else if (state == 4 && ((state_timer > 1.7 && errs.pos_err < 0.010) || state_timer > 3.0)) {
-            state = 5;
-        } else if (state == 5 && ((state_timer > 1.2 && errs.pos_err < 0.008) || state_timer > 2.2)) {
-            state = 6;
-        } else if (state == 6 && state_timer > 0.8) {
-            state = 7;
-        }
-
-        if (state != prev_state) {
-            if (verbose) {
-                const double* cp = (cube_id >= 0) ? (d->xpos + 3 * cube_id) : grasp_pos;
-                const double* ep = d->site_xpos + 3 * ee_site_id;
-                std::cout << std::fixed << std::setprecision(4)
-                          << "[t=" << d->time << "s] " << stateName(prev_state)
-                          << " -> " << stateName(state)
-                          << " | ee=(" << ep[0] << "," << ep[1] << "," << ep[2] << ")"
-                          << " | cube=(" << cp[0] << "," << cp[1] << "," << cp[2] << ")"
-                          << " | err=" << errs.pos_err * 1000.0 << "mm"
-                          << " | grip_q=" << d->qpos[idx.qpos[5]] << std::endl;
-            }
-            state_timer = 0.0;
-        }
-    }
-};
-
-int main(int argc, char** argv) {
-    bool headless = false;
-    for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--headless") == 0) headless = true;
-    }
-
-    char error[1000] = "Could not load XML model";
-    m = mj_loadXML("model/scene.xml", nullptr, error, 1000);
-    if (!m) {
-        m = mj_loadXML("../model/scene.xml", nullptr, error, 1000);
-    }
-    if (!m) {
-        std::cerr << "Load model error: " << error << std::endl;
-        return 1;
-    }
-    d = mj_makeData(m);
-
-    ArmIndices idx;
-    if (!resolveArmIndices(m, idx)) {
-        mj_deleteData(d);
-        mj_deleteModel(m);
-        return 1;
-    }
-
-    int ee_site_id = mj_name2id(m, mjOBJ_SITE, "grasp_center");
-    if (ee_site_id < 0) ee_site_id = mj_name2id(m, mjOBJ_SITE, "gripperframe");
-    if (ee_site_id < 0) {
-        std::cerr << "Could not find grasp_center or gripperframe site!" << std::endl;
-        return 1;
-    }
+    RRTConnectPlanner planner;
+    planner.init(m, arm);
 
     int cube_id = mj_name2id(m, mjOBJ_BODY, "red_cube");
     int target_site_id = mj_name2id(m, mjOBJ_SITE, "target_zone");
-    int cam_id = mj_name2id(m, mjOBJ_CAMERA, "wrist_cam");
+    int cube_geom_id = mj_name2id(m, mjOBJ_GEOM, "red_cube_geom");
+    int plat_geom_id = mj_name2id(m, mjOBJ_GEOM, "target_platform_geom");
+    int obs_geom_id  = mj_name2id(m, mjOBJ_GEOM, "obstacle_wall_geom");
 
-    std::cout << "EE site ID: " << ee_site_id
-              << " (" << mj_id2name(m, mjOBJ_SITE, ee_site_id) << ")\n";
-    std::cout << "Cube ID: " << cube_id
-              << ", Target site ID: " << target_site_id
-              << ", Wrist cam ID: " << cam_id << std::endl;
-
-    // 接近垂直向下的安全起始姿态
-    double q_cmd[6] = {0.0, -0.25, 0.25, 1.45, 0.0, 0.85};
-    for (int j = 0; j < 6; ++j) {
-        d->qpos[idx.qpos[j]] = q_cmd[j];
-        d->ctrl[idx.act[j]] = q_cmd[j];
+    if (mode == ControlMode::GRAVITY_COMP) {
+        arm.setJointState(d, unfoldedJointPose());
+    } else {
+        arm.setJointState(d, stowedJointPose());
     }
     mj_forward(m, d);
 
-    PickPlaceController ctrl;
+    ArmState state;
+    PickPlaceFSM fsm;
+    fsm.reset();
+    fsm.setPlanner(&planner);
+    fsm.setUseRRT(use_rrt);
 
-    if (headless) {
-        // 无头物理验证模式：运行完整抓放周期并检查 wrist_cam 视角及放置精度
-        double max_cube_z = 0.0;
-        bool cam_checked = false;
-        while (d->time < 13.0) {
-            ctrl.step(ee_site_id, cube_id, target_site_id, idx, q_cmd, true);
-            mj_step(m, d);
-            if (cube_id >= 0) {
-                double cz = d->xpos[3 * cube_id + 2];
-                if (cz > max_cube_z) max_cube_z = cz;
-            }
-            // 在预抓取到位时检查腕部相机视野是否对准方块
-            if (!cam_checked && ctrl.state == 1 && cam_id >= 0 && cube_id >= 0) {
-                cam_checked = true;
-                const double* cpos = d->cam_xpos + 3 * cam_id;
-                const double* cmat = d->cam_xmat + 9 * cam_id; // row-major: cols are cam +X, +Y, +Z
-                const double* bpos = d->xpos + 3 * cube_id;
-                double rel[3] = {bpos[0] - cpos[0], bpos[1] - cpos[1], bpos[2] - cpos[2]};
-                // 转换到相机局部坐标 (cmat^T * rel)
-                double cx = cmat[0]*rel[0] + cmat[3]*rel[1] + cmat[6]*rel[2];
-                double cy = cmat[1]*rel[0] + cmat[4]*rel[1] + cmat[7]*rel[2];
-                double cz = cmat[2]*rel[0] + cmat[5]*rel[1] + cmat[8]*rel[2];
-                double depth = -cz; // MuJoCo 相机沿 -Z 观察
-                double fovy_rad = m->cam_fovy[cam_id] * 3.14159265358979323846 / 180.0;
-                double tan_half = std::tan(0.5 * fovy_rad);
-                double nx = (depth > 1e-4) ? cx / (depth * tan_half * (4.0 / 3.0)) : 999.0;
-                double ny = (depth > 1e-4) ? cy / (depth * tan_half) : 999.0;
-                std::cout << std::fixed << std::setprecision(4)
-                          << "[WristCam Check] depth=" << depth << "m, NDC=("
-                          << nx << ", " << ny << "), visible="
-                          << ((depth > 0.01 && std::fabs(nx) < 1.0 && std::fabs(ny) < 1.0) ? "YES" : "NO")
-                          << std::endl;
+    std::ofstream csv;
+    if (!csv_path.empty()) {
+        csv.open(csv_path);
+        csv << "time,state,ee_x,ee_y,ee_z,tgt_x,tgt_y,tgt_z,pos_err_mm,rot_err,tau_norm,max_tau,qp_iters,cube_x,cube_y,cube_z\n";
+    }
+
+    double sum_sq_err = 0.0;
+    int task_samples = 0;
+    double max_pos_err = 0.0;
+    double max_tau = 0.0;
+    double max_cube_z = 0.0;
+    double total_ctrl_us = 0.0;
+    long long total_qp_iters = 0;
+    int qp_samples = 0;
+    int total_steps = 0;
+    int obs_collisions = 0;
+
+    Vec3 init_ee_pos = Vec3::Zero();
+    bool init_recorded = false;
+
+    const double sim_duration = (mode == ControlMode::GRAVITY_COMP) ? 5.0 : 16.0;
+    while (d->time < sim_duration) {
+        auto t0 = std::chrono::steady_clock::now();
+        arm.update(m, d, state);
+        if (!init_recorded) {
+            init_ee_pos = state.ee_pos;
+            init_recorded = true;
+        }
+
+        Vec3 cube_pos(d->xpos[3 * cube_id + 0], d->xpos[3 * cube_id + 1], d->xpos[3 * cube_id + 2]);
+        Vec3 goal_surf(d->site_xpos[3 * target_site_id + 0],
+                       d->site_xpos[3 * target_site_id + 1],
+                       d->site_xpos[3 * target_site_id + 2]);
+
+        FSMOutput out = fsm.step(m->opt.timestep, d->time, arm, state, cube_pos, goal_surf, mode, verbose);
+        arm.applyTorque(m, d, out.arm_tau, out.grip_tau);
+        auto t1 = std::chrono::steady_clock::now();
+
+        total_ctrl_us += std::chrono::duration<double, std::micro>(t1 - t0).count();
+        ++total_steps;
+        if (out.telem.qp_iters > 0) {
+            total_qp_iters += out.telem.qp_iters;
+            ++qp_samples;
+        }
+
+        if (mode == ControlMode::GRAVITY_COMP) {
+            double drift = (state.ee_pos - init_ee_pos).norm();
+            sum_sq_err += drift * drift;
+            ++task_samples;
+            if (drift > max_pos_err) max_pos_err = drift;
+        } else if (out.in_task_space) {
+            sum_sq_err += out.telem.pos_err * out.telem.pos_err;
+            ++task_samples;
+            if (out.telem.pos_err > max_pos_err) max_pos_err = out.telem.pos_err;
+        }
+        if (out.telem.max_abs_tau > max_tau) max_tau = out.telem.max_abs_tau;
+        if (cube_pos.z() > max_cube_z) max_cube_z = cube_pos.z();
+
+        if (csv.is_open() && (total_steps % 5 == 0)) {
+            csv << std::fixed << std::setprecision(5)
+                << d->time << "," << PickPlaceFSM::stateName(fsm.state()) << ","
+                << state.ee_pos.x() << "," << state.ee_pos.y() << "," << state.ee_pos.z() << ","
+                << out.target_pos.x() << "," << out.target_pos.y() << "," << out.target_pos.z() << ","
+                << out.telem.pos_err * 1000.0 << "," << out.telem.rot_err << ","
+                << out.telem.tau_norm << "," << out.telem.max_abs_tau << ","
+                << out.telem.qp_iters << ","
+                << cube_pos.x() << "," << cube_pos.y() << "," << cube_pos.z() << "\n";
+        }
+
+        mj_step(m, d);
+
+        if (obs_geom_id >= 0) {
+            for (int c = 0; c < d->ncon; ++c) {
+                if (d->contact[c].geom1 == obs_geom_id || d->contact[c].geom2 == obs_geom_id) {
+                    ++obs_collisions;
+                    break;
+                }
             }
         }
-        const double* cp = d->xpos + 3 * cube_id;
-        const double* gp = d->site_xpos + 3 * target_site_id;
-        double xy_err = std::hypot(cp[0] - gp[0], cp[1] - gp[1]);
-        std::cout << std::fixed << std::setprecision(4)
-                  << "[Summary] max_cube_z=" << max_cube_z << "m"
-                  << " | final_cube=(" << cp[0] << "," << cp[1] << "," << cp[2] << ")"
-                  << " | goal=(" << gp[0] << "," << gp[1] << ")"
-                  << " | xy_err=" << xy_err * 1000.0 << "mm" << std::endl;
-        mj_deleteData(d);
-        mj_deleteModel(m);
+    }
+
+    BenchmarkResult res;
+    res.mode = mode;
+    res.use_rrt = use_rrt;
+    res.pos_rmse_mm = (task_samples > 0) ? std::sqrt(sum_sq_err / task_samples) * 1000.0 : 0.0;
+    res.max_pos_err_mm = max_pos_err * 1000.0;
+    res.max_tau_nm = max_tau;
+    res.avg_step_us = (total_steps > 0) ? (total_ctrl_us / total_steps) : 0.0;
+    res.avg_qp_iters = (qp_samples > 0) ? (static_cast<double>(total_qp_iters) / qp_samples) : 0.0;
+    res.plan_ms = fsm.lastPlan().solve_time_ms;
+    res.obs_collisions = obs_collisions;
+    res.max_cube_z = max_cube_z;
+    res.final_cube_z = d->xpos[3 * cube_id + 2];
+    res.final_xy_err_mm = std::hypot(
+        d->xpos[3 * cube_id + 0] - d->site_xpos[3 * target_site_id + 0],
+        d->xpos[3 * cube_id + 1] - d->site_xpos[3 * target_site_id + 1]
+    ) * 1000.0;
+
+    for (int c = 0; c < d->ncon; ++c) {
+        int g1 = d->contact[c].geom1;
+        int g2 = d->contact[c].geom2;
+        if ((g1 == cube_geom_id && g2 == plat_geom_id) ||
+            (g2 == cube_geom_id && g1 == plat_geom_id)) {
+            res.on_platform = true;
+            break;
+        }
+    }
+
+    mj_deleteData(d);
+    return res;
+}
+
+// 动态压力测试：高速 3D 8字形轨迹跟踪 + t=2.5s 侧向 4.0 N 外力冲击扰动，对比 QP-OSC vs OSC vs PURE_PD
+struct StressResult {
+    double rmse_mm = 0.0;
+    double max_err_mm = 0.0;
+    double max_tau_nm = 0.0;
+    double avg_us = 0.0;
+    double max_vel_rad_s = 0.0;
+};
+
+StressResult runDynamicStressTest(mjModel* m, ControlMode mode, const std::string& csv_path) {
+    mjData* d = mj_makeData(m);
+    ArmModel arm;
+    arm.init(m, "grasp_center");
+    arm.setJointState(d, unfoldedJointPose());
+    mj_forward(m, d);
+
+    int gripper_body_id = mj_name2id(m, mjOBJ_BODY, "gripper");
+
+    ArmState state;
+    QPOSCController qp_osc;
+    QPOSCConfig qp_cfg;
+    OSCConfig osc_cfg;
+
+    std::ofstream csv;
+    if (!csv_path.empty()) {
+        csv.open(csv_path);
+        csv << "time,ee_x,ee_y,ee_z,tgt_x,tgt_y,tgt_z,pos_err_mm,tau_norm,max_tau,disturb_fy\n";
+    }
+
+    // 8字形高速 Lissajous 轨迹（位于机械臂垂直可达工作空间内，远离地面与障碍墙）
+    const Vec3 center(0.22, 0.05, 0.075);
+    const double ax = 0.032, ay = 0.048, az = 0.018;
+    const double w = 2.8; // rad/s (高速动态耦合工况)
+
+    double sum_sq = 0.0, max_err = 0.0, max_tau = 0.0, max_vel = 0.0, total_us = 0.0;
+    int steps = 0;
+
+    while (d->time < 5.0) {
+        double t = d->time;
+        // t in [2.5, 2.7] 施加 4.0 N 侧向外力脉冲冲击
+        double fy_disturb = (t >= 2.5 && t <= 2.7) ? 4.0 : 0.0;
+        if (gripper_body_id >= 0) {
+            d->xfrc_applied[6 * gripper_body_id + 1] = fy_disturb;
+        }
+
+        auto t0 = std::chrono::steady_clock::now();
+        arm.update(m, d, state);
+
+        // 前 0.5s 平滑拉入轨迹起点，之后做高速 8 字跟踪
+        double ramp = std::min(1.0, t / 0.5);
+        TaskTarget tgt;
+        tgt.pos = center + ramp * Vec3(ax * std::sin(w * t), ay * std::sin(2.0 * w * t), az * std::cos(w * t));
+        tgt.vel = ramp * Vec3(ax * w * std::cos(w * t), 2.0 * ay * w * std::cos(2.0 * w * t), -az * w * std::sin(w * t));
+        tgt.acc = ramp * Vec3(-ax * w * w * std::sin(w * t), -4.0 * ay * w * w * std::sin(2.0 * w * t), -az * w * w * std::cos(w * t));
+        tgt.approach_dir = Vec3(0.0, 0.0, -1.0);
+        tgt.q_null_nom = state.q;
+        tgt.q_null_nom[4] = 0.0;
+
+        ControlTelemetry telem;
+        Vec5 tau;
+        if (mode == ControlMode::QP_OSC) {
+            tau = qp_osc.computeTorque(state, arm, tgt, qp_cfg, telem);
+        } else {
+            tau = computeOSCTorque(state, tgt, osc_cfg, telem, mode == ControlMode::OSC);
+        }
+        double g_tau = computeGripperTorque(state, 0.0);
+        arm.applyTorque(m, d, tau, g_tau);
+        auto t1 = std::chrono::steady_clock::now();
+
+        total_us += std::chrono::duration<double, std::micro>(t1 - t0).count();
+        ++steps;
+
+        if (t >= 0.6) {
+            sum_sq += telem.pos_err * telem.pos_err;
+            max_err = std::max(max_err, telem.pos_err);
+        }
+        max_tau = std::max(max_tau, telem.max_abs_tau);
+        max_vel = std::max(max_vel, state.qd.cwiseAbs().maxCoeff());
+
+        if (csv.is_open() && (steps % 5 == 0)) {
+            csv << std::fixed << std::setprecision(5)
+                << t << "," << state.ee_pos.x() << "," << state.ee_pos.y() << "," << state.ee_pos.z() << ","
+                << tgt.pos.x() << "," << tgt.pos.y() << "," << tgt.pos.z() << ","
+                << telem.pos_err * 1000.0 << "," << telem.tau_norm << "," << telem.max_abs_tau << ","
+                << fy_disturb << "\n";
+        }
+
+        mj_step(m, d);
+    }
+
+    int eval_steps = std::max(1, steps - static_cast<int>(0.6 / m->opt.timestep));
+    StressResult res;
+    res.rmse_mm = std::sqrt(sum_sq / eval_steps) * 1000.0;
+    res.max_err_mm = max_err * 1000.0;
+    res.max_tau_nm = max_tau;
+    res.avg_us = total_us / std::max(1, steps);
+    res.max_vel_rad_s = max_vel;
+    mj_deleteData(d);
+    return res;
+}
+
+void printBenchmarkTable(
+    const BenchmarkResult& qp_rrt,
+    const BenchmarkResult& osc_rrt,
+    const BenchmarkResult& osc_line,
+    const BenchmarkResult& pd_rrt,
+    const BenchmarkResult& grav
+) {
+    std::cout << "\n==================== Full-Stack Pick-and-Place & Obstacle Avoidance Benchmark (500 Hz) ====================\n";
+    std::cout << std::left << std::setw(24) << "Configuration"
+              << std::right << std::setw(10) << "RMSE(mm)"
+              << std::setw(9)  << "Plan(ms)"
+              << std::setw(9)  << "ObsHits"
+              << std::setw(10) << "MaxTau"
+              << std::setw(10) << "Loop(us)"
+              << std::setw(10) << "CubeZ(m)"
+              << std::setw(10) << "XYErr(mm)"
+              << std::setw(8)  << "OnPlat" << "\n";
+    std::cout << "-----------------------------------------------------------------------------------------------------------\n";
+    auto row = [](const char* name, const BenchmarkResult& r) {
+        std::cout << std::left << std::setw(24) << name
+                  << std::right << std::fixed << std::setprecision(2)
+                  << std::setw(10) << r.pos_rmse_mm
+                  << std::setw(9)  << r.plan_ms
+                  << std::setw(9)  << r.obs_collisions
+                  << std::setw(10) << r.max_tau_nm
+                  << std::setw(10) << r.avg_step_us
+                  << std::setprecision(4) << std::setw(10) << r.final_cube_z
+                  << std::setprecision(1) << std::setw(10) << r.final_xy_err_mm
+                  << std::setw(8)  << (r.on_platform ? "YES" : "NO") << "\n";
+    };
+    row("QP-OSC + RRT-Connect", qp_rrt);
+    row("OSC + RRT-Connect",    osc_rrt);
+    row("OSC (No RRT / Line)",  osc_line);
+    row("PURE_PD + RRT",        pd_rrt);
+    row("GRAVITY_COMP (5s)",    grav);
+    std::cout << "===========================================================================================================\n";
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    bool headless = false;
+    bool benchmark = false;
+    bool stress = false;
+    std::string csv_path;
+    std::string export_dir;
+
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--headless") == 0) {
+            headless = true;
+        } else if (std::strcmp(argv[i], "--benchmark") == 0) {
+            benchmark = true;
+        } else if (std::strcmp(argv[i], "--stress") == 0) {
+            stress = true;
+        } else if (std::strcmp(argv[i], "--no-rrt") == 0) {
+            g_use_rrt = false;
+        } else if (std::strcmp(argv[i], "--no-vision") == 0) {
+            g_use_vision = false;
+        } else if (std::strcmp(argv[i], "--mode") == 0 && i + 1 < argc) {
+            ++i;
+            if (std::strcmp(argv[i], "qp") == 0 || std::strcmp(argv[i], "qp_osc") == 0) g_mode = ControlMode::QP_OSC;
+            else if (std::strcmp(argv[i], "osc") == 0)  g_mode = ControlMode::OSC;
+            else if (std::strcmp(argv[i], "pd") == 0)   g_mode = ControlMode::PURE_PD;
+            else if (std::strcmp(argv[i], "grav") == 0) g_mode = ControlMode::GRAVITY_COMP;
+        } else if (std::strcmp(argv[i], "--csv") == 0 && i + 1 < argc) {
+            csv_path = argv[++i];
+        } else if (std::strcmp(argv[i], "--export-dir") == 0 && i + 1 < argc) {
+            export_dir = argv[++i];
+        }
+    }
+
+    char error[1000] = "Could not load torque XML model";
+    g_m = mj_loadXML("model/scene_torque.xml", nullptr, error, 1000);
+    if (!g_m) {
+        g_m = mj_loadXML("../model/scene_torque.xml", nullptr, error, 1000);
+    }
+    if (!g_m) {
+        std::cerr << "Load model error: " << error << std::endl;
+        return 1;
+    }
+
+    if (benchmark) {
+        std::string p_qp   = export_dir.empty() ? "" : (export_dir + "/pick_qp_osc.csv");
+        std::string p_osc  = export_dir.empty() ? "" : (export_dir + "/pick_osc.csv");
+        std::string p_line = export_dir.empty() ? "" : (export_dir + "/pick_no_rrt.csv");
+        std::string p_pd   = export_dir.empty() ? "" : (export_dir + "/pick_pure_pd.csv");
+
+        BenchmarkResult r_qp   = runHeadlessEpisode(g_m, ControlMode::QP_OSC, true,  p_qp, true);
+        BenchmarkResult r_osc  = runHeadlessEpisode(g_m, ControlMode::OSC,    true,  p_osc, false);
+        BenchmarkResult r_line = runHeadlessEpisode(g_m, ControlMode::OSC,    false, p_line, false);
+        BenchmarkResult r_pd   = runHeadlessEpisode(g_m, ControlMode::PURE_PD, true, p_pd, false);
+        BenchmarkResult r_grav = runHeadlessEpisode(g_m, ControlMode::GRAVITY_COMP, true, "", false);
+        printBenchmarkTable(r_qp, r_osc, r_line, r_pd, r_grav);
+        std::cout << "[QP-OSC Solver] avg ADMM iterations = " << std::fixed << std::setprecision(1)
+                  << r_qp.avg_qp_iters << ", avg total control loop = " << std::setprecision(2)
+                  << r_qp.avg_step_us << " us\n";
+
+        if (!stress) {
+            mj_deleteModel(g_m);
+            return 0;
+        }
+    }
+
+    if (stress) {
+        std::string s_qp  = export_dir.empty() ? "" : (export_dir + "/stress_qp_osc.csv");
+        std::string s_osc = export_dir.empty() ? "" : (export_dir + "/stress_osc.csv");
+        std::string s_pd  = export_dir.empty() ? "" : (export_dir + "/stress_pure_pd.csv");
+
+        StressResult sqp  = runDynamicStressTest(g_m, ControlMode::QP_OSC,  s_qp);
+        StressResult sosc = runDynamicStressTest(g_m, ControlMode::OSC,     s_osc);
+        StressResult spd  = runDynamicStressTest(g_m, ControlMode::PURE_PD, s_pd);
+
+        std::cout << "\n========== High-Speed Figure-8 + 4.0 N Lateral Impulse Stress Test ==========\n";
+        std::cout << std::left << std::setw(22) << "Controller"
+                  << std::right << std::setw(11) << "RMSE(mm)"
+                  << std::setw(12) << "MaxErr(mm)"
+                  << std::setw(11) << "MaxTau"
+                  << std::setw(11) << "MaxVel"
+                  << std::setw(10) << "Loop(us)" << "\n";
+        std::cout << "-----------------------------------------------------------------------------\n";
+        auto srow = [](const char* n, const StressResult& r) {
+            std::cout << std::left << std::setw(22) << n
+                      << std::right << std::fixed << std::setprecision(2)
+                      << std::setw(11) << r.rmse_mm
+                      << std::setw(12) << r.max_err_mm
+                      << std::setw(11) << r.max_tau_nm
+                      << std::setw(11) << r.max_vel_rad_s
+                      << std::setw(10) << r.avg_us << "\n";
+        };
+        srow("QP-OSC (Constrained)", sqp);
+        srow("OSC (Analytical)",     sosc);
+        srow("PURE_PD (No FF)",      spd);
+        std::cout << "=============================================================================\n";
+
+        mj_deleteModel(g_m);
         return 0;
     }
 
+    if (headless) {
+        BenchmarkResult res = runHeadlessEpisode(g_m, g_mode, g_use_rrt, csv_path, true);
+        std::cout << std::fixed << std::setprecision(4)
+                  << "[Summary] mode=" << modeName(g_mode)
+                  << " | rrt=" << (g_use_rrt ? "ON" : "OFF")
+                  << " | obs_hits=" << res.obs_collisions
+                  << " | rmse=" << res.pos_rmse_mm << "mm"
+                  << " | plan=" << res.plan_ms << "ms"
+                  << " | loop=" << res.avg_step_us << "us"
+                  << " | final_cube_z=" << res.final_cube_z << "m"
+                  << " | on_platform=" << (res.on_platform ? "YES" : "NO")
+                  << " | xy_err=" << res.final_xy_err_mm << "mm" << std::endl;
+        mj_deleteModel(g_m);
+        return 0;
+    }
+
+    // ==================== 交互式可视化模式（含 Eye-in-Hand RGB-D 真实视觉闭环） ====================
+    g_d = mj_makeData(g_m);
+    ArmModel arm;
+    if (!arm.init(g_m, "grasp_center")) {
+        mj_deleteData(g_d);
+        mj_deleteModel(g_m);
+        return 1;
+    }
+
+    RRTConnectPlanner planner;
+    planner.init(g_m, arm);
+
+    int cube_id = mj_name2id(g_m, mjOBJ_BODY, "red_cube");
+    int target_site_id = mj_name2id(g_m, mjOBJ_SITE, "target_zone");
+    int cam_id = mj_name2id(g_m, mjOBJ_CAMERA, "wrist_cam");
+
+    arm.setJointState(g_d, stowedJointPose());
+    mj_forward(g_m, g_d);
+
+    ArmState state;
+    PickPlaceFSM fsm;
+    fsm.reset();
+    fsm.setPlanner(&planner);
+    fsm.setUseRRT(g_use_rrt);
+
     if (!glfwInit()) return 1;
-    GLFWwindow* window = glfwCreateWindow(1200, 900, "SO-101 IK + WristCam", nullptr, nullptr);
+    GLFWwindow* window = glfwCreateWindow(
+        1280, 900, "SO-101 Full-Stack P&C: QP-OSC + RRT-Connect + Eye-in-Hand RGB-D", nullptr, nullptr);
     if (!window) {
         glfwTerminate();
         return 1;
@@ -488,23 +576,24 @@ int main(int argc, char** argv) {
     glfwMakeContextCurrent(window);
     glfwSwapInterval(1);
 
-    mjv_defaultCamera(&cam);
-    mjv_defaultOption(&opt);
-    mjv_defaultScene(&scn);
-    mjr_defaultContext(&con);
+    mjv_defaultCamera(&g_cam);
+    mjv_defaultOption(&g_opt);
+    mjv_defaultScene(&g_scn);
+    mjr_defaultContext(&g_con);
 
-    mjv_makeScene(m, &scn, 2000);
-    mjr_makeContext(m, &con, mjFONTSCALE_150);
+    mjv_makeScene(g_m, &g_scn, 2500);
+    mjr_makeContext(g_m, &g_con, mjFONTSCALE_150);
 
-    // 主视角
-    cam.azimuth = 135;
-    cam.elevation = -25;
-    cam.distance = 0.75;
-    cam.lookat[0] = 0.16;
-    cam.lookat[1] = -0.05;
-    cam.lookat[2] = 0.08;
+    EyeInHandVision vision;
+    bool vision_ok = vision.init(g_m, &g_con, "wrist_cam", 160, 120);
 
-    // 腕部画中画相机
+    g_cam.azimuth = 135;
+    g_cam.elevation = -25;
+    g_cam.distance = 0.78;
+    g_cam.lookat[0] = 0.16;
+    g_cam.lookat[1] = -0.06;
+    g_cam.lookat[2] = 0.10;
+
     mjvCamera wrist_cam;
     mjv_defaultCamera(&wrist_cam);
     if (cam_id >= 0) {
@@ -515,25 +604,79 @@ int main(int argc, char** argv) {
     glfwSetMouseButtonCallback(window, mouse_button);
     glfwSetCursorPosCallback(window, mouse_move);
     glfwSetScrollCallback(window, scroll);
+    glfwSetKeyCallback(window, keyboard);
+
+    std::cout << "Controls:\n"
+              << "  [1] QP-OSC  [2] Analytical OSC  [3] Pure PD  [4] Gravity Comp\n"
+              << "  [O] Toggle RRT-Connect Avoidance  [V] Toggle Eye-in-Hand Vision  [R] Reset  [ESC] Quit\n";
+
+    VisionDetection last_det;
+    Vec3 observed_cube(0.22, 0.0, 0.015);
+    FSMOutput last_out;
 
     while (!glfwWindowShouldClose(window)) {
-        mjtNum simstart = d->time;
-        while (d->time - simstart < 1.0 / 60.0) {
-            ctrl.step(ee_site_id, cube_id, target_site_id, idx, q_cmd, false);
-            mj_step(m, d);
+        if (g_request_reset) {
+            g_request_reset = false;
+            mj_resetData(g_m, g_d);
+            arm.setJointState(g_d, (g_mode == ControlMode::GRAVITY_COMP) ? unfoldedJointPose() : stowedJointPose());
+            mj_forward(g_m, g_d);
+            fsm.reset();
+            fsm.setUseRRT(g_use_rrt);
+            last_det = VisionDetection();
         }
 
-        // 主窗口渲染
+        // 在主渲染线程 60 Hz 运行腕部相机离屏 RGB-D 视觉识别（仅在抓取前定位方块）
+        Vec3 true_cube(g_d->xpos[3 * cube_id + 0], g_d->xpos[3 * cube_id + 1], g_d->xpos[3 * cube_id + 2]);
+        if (g_use_vision && vision_ok &&
+            (fsm.state() == FSMState::UNFOLD || fsm.state() == FSMState::PRE_GRASP)) {
+            VisionDetection det = vision.detectRedCube(g_m, g_d, &g_opt, &g_scn, &g_con);
+            if (det.detected) {
+                last_det = det;
+                observed_cube = det.world_pos;
+            }
+        } else if (!g_use_vision) {
+            observed_cube = true_cube;
+        }
+
+        mjtNum simstart = g_d->time;
+        while (g_d->time - simstart < 1.0 / 60.0) {
+            arm.update(g_m, g_d, state);
+            Vec3 goal_surf(g_d->site_xpos[3 * target_site_id + 0],
+                           g_d->site_xpos[3 * target_site_id + 1],
+                           g_d->site_xpos[3 * target_site_id + 2]);
+            last_out = fsm.step(g_m->opt.timestep, g_d->time, arm, state, observed_cube, goal_surf, g_mode, true);
+            arm.applyTorque(g_m, g_d, last_out.arm_tau, last_out.grip_tau);
+            mj_step(g_m, g_d);
+        }
+
+        // 主窗口渲染 + 青色 RRT-Connect 避障轨迹
         mjrRect viewport = {0, 0, 0, 0};
         glfwGetFramebufferSize(window, &viewport.width, &viewport.height);
-        mjv_updateScene(m, d, &opt, nullptr, &cam, mjCAT_ALL, &scn);
-        mjr_render(viewport, &scn, &con);
+        mjv_updateScene(g_m, g_d, &g_opt, nullptr, &g_cam, mjCAT_ALL, &g_scn);
+        if (fsm.useRRT() && fsm.lastPlan().success) {
+            renderPlannedPath(&g_scn, fsm.lastPlan().ee_vis_points);
+        }
+        mjr_render(viewport, &g_scn, &g_con);
 
-        // 左上角显示当前状态
-        std::string status_text = std::string("State: ") + PickPlaceController::stateName(ctrl.state);
-        mjr_overlay(mjFONT_NORMAL, mjGRID_TOPLEFT, viewport, status_text.c_str(), nullptr, &con);
+        // 左上角实时运控 HUD
+        std::ostringstream hud;
+        hud << std::fixed << std::setprecision(2)
+            << "Ctrl [1/2/3/4]: " << modeName(g_mode) << "\n"
+            << "RRT [O]: " << (fsm.useRRT() ? "ON" : "OFF (Line)")
+            << " | Vision [V]: " << (g_use_vision ? (last_det.detected ? "RGB-D LOCKED" : "RGB-D SEARCH") : "GroundTruth");
+        if (g_use_vision && last_det.detected) {
+            double vis_err_mm = (last_det.world_pos - true_cube).head<2>().norm() * 1000.0;
+            hud << " (err=" << vis_err_mm << "mm)";
+        }
+        hud << "\nState: " << PickPlaceFSM::stateName(fsm.state())
+            << " | PosErr: " << (last_out.telem.pos_err * 1000.0) << " mm"
+            << " | ||tau||: " << last_out.telem.tau_norm << " Nm";
+        if (g_mode == ControlMode::QP_OSC) {
+            hud << " | QP iters: " << last_out.telem.qp_iters;
+        }
+        mjr_overlay(mjFONT_NORMAL, mjGRID_TOPLEFT, viewport, hud.str().c_str(), nullptr, &g_con);
 
-        // 右下角腕部相机画中画（自适应窗口尺寸，避免负坐标越界）
+        // 右下角腕部相机画中画
         if (cam_id >= 0 && viewport.width >= 200 && viewport.height >= 160) {
             int pip_w = std::min(360, std::max(160, viewport.width / 3));
             int pip_h = pip_w * 3 / 4;
@@ -542,19 +685,19 @@ int main(int argc, char** argv) {
                 pip_w = pip_h * 4 / 3;
             }
             mjrRect pip_rect = {viewport.width - pip_w - 12, 12, pip_w, pip_h};
-            mjv_updateScene(m, d, &opt, nullptr, &wrist_cam, mjCAT_ALL, &scn);
-            mjr_render(pip_rect, &scn, &con);
-            mjr_overlay(mjFONT_NORMAL, mjGRID_TOPLEFT, pip_rect, "Wrist Cam", nullptr, &con);
+            mjv_updateScene(g_m, g_d, &g_opt, nullptr, &wrist_cam, mjCAT_ALL, &g_scn);
+            mjr_render(pip_rect, &g_scn, &g_con);
+            mjr_overlay(mjFONT_NORMAL, mjGRID_TOPLEFT, pip_rect, "Wrist Cam (RGB-D)", nullptr, &g_con);
         }
 
         glfwSwapBuffers(window);
         glfwPollEvents();
     }
 
-    mjv_freeScene(&scn);
-    mjr_freeContext(&con);
-    mj_deleteData(d);
-    mj_deleteModel(m);
+    mjv_freeScene(&g_scn);
+    mjr_freeContext(&g_con);
+    mj_deleteData(g_d);
+    mj_deleteModel(g_m);
     glfwTerminate();
     return 0;
 }

@@ -29,9 +29,14 @@
             solimp="0.95 0.99 0.001" solref="0.005 1"/>
     </body>
 
-    <!-- 绿色目标放置区（纯视觉标记，不碰撞） -->
-    <site name="target_zone" pos="0.15 -0.15 0.005" size="0.03 0.03 0.005"
-          type="box" rgba="0.1 0.8 0.2 0.4"/>
+    <!-- 绿色目标放置台（真实物理刚体平台，顶面高度 z=0.010m，带碰撞与摩擦） -->
+    <body name="target_platform" pos="0.15 -0.15 0.005">
+      <geom name="target_platform_geom" type="box" size="0.035 0.035 0.005"
+            rgba="0.12 0.78 0.25 1.0" condim="4" friction="1.2 0.02 0.001"
+            solimp="0.95 0.99 0.001" solref="0.005 1"/>
+      <!-- 平台顶面中心定位点（z_world = 0.010m），不渲染、仅用于控制器读取表面高度 -->
+      <site name="target_zone" pos="0 0 0.005" size="0.001 0.001 0.001" rgba="0 0 0 0"/>
+    </body>
 
     </worldbody>
 </mujoco>
