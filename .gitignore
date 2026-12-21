@@ -1,0 +1,10 @@
+# 忽略 Python 缓存和虚拟环境
+__pycache__/
+*.pyc
+.venv/
+
+# 忽略大体积的官方模型和网格资源（保留在本地跑仿真用，不传上 Git）
+model/assets/
+*.stl
+*.part
+*.urdf
