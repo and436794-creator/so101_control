@@ -20,5 +20,16 @@
     <worldbody>
         <light pos="0 0 3.5" dir="0 0 -1" directional="true" />
         <geom name="floor" size="0 0 0.05" pos="0 0 0" type="plane" material="groundplane" />
+            <!-- 红色可抓取小方块 -->
+    <body name="red_cube" pos="0.22 0.0 0.02">
+      <freejoint/>
+      <geom name="red_cube_geom" type="box" size="0.015 0.015 0.015"
+            rgba="0.9 0.2 0.2 1" mass="0.05" friction="1.0 0.005 0.0001"/>
+    </body>
+
+    <!-- 绿色目标放置区（纯视觉标记，不碰撞） -->
+    <site name="target_zone" pos="0.15 -0.15 0.005" size="0.03 0.03 0.005"
+          type="box" rgba="0.1 0.8 0.2 0.4"/>
+
     </worldbody>
 </mujoco>
