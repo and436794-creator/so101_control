@@ -15,23 +15,38 @@ struct VisionDetection {
     double v_norm = 0.0;           // 图像归一化质心 Y [0, 1] (bottom-to-top)
 };
 
+struct SceneVisionResult {
+    VisionDetection red_cube;
+    VisionDetection green_platform;
+};
+
 // Eye-in-Hand (眼在手上) RGB-D 视觉检测与 3D 反投影模块：
-//   1. 利用 MuJoCo 离屏渲染 (mjFB_OFFSCREEN) 读取 wrist_cam 的 RGB + 深度缓冲
-//   2. 颜色阈值分割提取目标像素质心与中位深度（抗边缘噪声）
-//   3. 结合相机内参 (fovy) + OpenGL 非线性深度还原 + 手眼外参 (cam_xpos, cam_xmat) 反投影至世界坐标系
+//   单次离屏渲染同时检测：
+//     1) 红色可抓取方块（像素质心 + 中位深度反投影）
+//     2) 绿色目标放置台（逐像素 3D 反投影均值求顶面中心 + 顶面高度估计，抗透视倾斜误差）
 class EyeInHandVision {
 public:
     bool init(const mjModel* m, const mjrContext* con, const char* cam_name = "wrist_cam",
               int width = 160, int height = 120);
 
-    // 从腕部相机离屏图像中检测红色方块 3D 世界坐标（不读取 d->xpos 真值！）
-    VisionDetection detectRedCube(
+    // 单次离屏取图，同时检测红方块与绿放置台（均不读取 MuJoCo 物体真值！）
+    SceneVisionResult detectScene(
         const mjModel* m,
         const mjData* d,
         mjvOption* opt,
         mjvScene* scn,
         mjrContext* con
     );
+
+    VisionDetection detectRedCube(
+        const mjModel* m,
+        const mjData* d,
+        mjvOption* opt,
+        mjvScene* scn,
+        mjrContext* con
+    ) {
+        return detectScene(m, d, opt, scn, con).red_cube;
+    }
 
     bool isReady() const { return ready_; }
 
@@ -42,10 +57,10 @@ private:
     int height_ = 120;
     mjvCamera cam_;
 
-    // 预分配像素缓冲，避免渲染循环内堆分配
     std::vector<unsigned char> rgb_buf_;
     std::vector<float> depth_buf_;
-    std::vector<double> depth_samples_;
+    std::vector<double> red_depths_;
+    std::vector<double> green_z_samples_;
 };
 
 } // namespace so101

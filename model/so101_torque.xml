@@ -163,20 +163,20 @@
     <mesh file="base_so101_v2.stl"/>
     <mesh file="wrist_camera_mount_so101_v1.stl" scale="0.001 0.001 0.001"/>
     <mesh file="wrist_camera_so101_v1.stl"/>
-    <material name="base_motor_holder_so101_v1_material" rgba="1 0.82 0.12 1"/>
-    <material name="base_so101_v2_material" rgba="1 0.82 0.12 1"/>
+    <material name="base_motor_holder_so101_v1_material" rgba="0.93 0.93 0.95 1"/>
+    <material name="base_so101_v2_material" rgba="0.93 0.93 0.95 1"/>
     <material name="sts3215_03a_v1_material" rgba="0.1 0.1 0.1 1"/>
-    <material name="waveshare_mounting_plate_so101_v2_material" rgba="1 0.82 0.12 1"/>
-    <material name="motor_holder_so101_base_v1_material" rgba="1 0.82 0.12 1"/>
-    <material name="rotation_pitch_so101_v1_material" rgba="1 0.82 0.12 1"/>
-    <material name="upper_arm_so101_v1_material" rgba="1 0.82 0.12 1"/>
-    <material name="under_arm_so101_v1_material" rgba="1 0.82 0.12 1"/>
-    <material name="motor_holder_so101_wrist_v1_material" rgba="1 0.82 0.12 1"/>
+    <material name="waveshare_mounting_plate_so101_v2_material" rgba="0.93 0.93 0.95 1"/>
+    <material name="motor_holder_so101_base_v1_material" rgba="0.93 0.93 0.95 1"/>
+    <material name="rotation_pitch_so101_v1_material" rgba="0.93 0.93 0.95 1"/>
+    <material name="upper_arm_so101_v1_material" rgba="0.93 0.93 0.95 1"/>
+    <material name="under_arm_so101_v1_material" rgba="0.93 0.93 0.95 1"/>
+    <material name="motor_holder_so101_wrist_v1_material" rgba="0.93 0.93 0.95 1"/>
     <material name="sts3215_03a_no_horn_v1_material" rgba="0.1 0.1 0.1 1.0"/>
-    <material name="wrist_roll_pitch_so101_v2_material" rgba="1 0.82 0.12 1"/>
-    <material name="wrist_roll_follower_so101_v1_material" rgba="1 0.82 0.12 1"/>
-    <material name="moving_jaw_so101_v1_material" rgba="1 0.82 0.12 1"/>
-    <material name="wrist_camera_mount_so101_v1_material" rgba="1 0.82 0.12 1"/>
+    <material name="wrist_roll_pitch_so101_v2_material" rgba="0.93 0.93 0.95 1"/>
+    <material name="wrist_roll_follower_so101_v1_material" rgba="0.93 0.93 0.95 1"/>
+    <material name="moving_jaw_so101_v1_material" rgba="0.93 0.93 0.95 1"/>
+    <material name="wrist_camera_mount_so101_v1_material" rgba="0.93 0.93 0.95 1"/>
     <material name="wrist_camera_so101_v1_material" rgba="0.1 0.1 0.1 1"/>
   </asset>
   <actuator>

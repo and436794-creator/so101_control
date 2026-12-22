@@ -146,7 +146,8 @@ BenchmarkResult runHeadlessEpisode(
     ControlMode mode,
     bool use_rrt,
     const std::string& csv_path,
-    bool verbose
+    bool verbose,
+    bool enable_scan = false
 ) {
     mjData* d = mj_makeData(m);
     ArmModel arm;
@@ -173,6 +174,7 @@ BenchmarkResult runHeadlessEpisode(
     fsm.reset();
     fsm.setPlanner(&planner);
     fsm.setUseRRT(use_rrt);
+    fsm.setEnablePlatformScan(enable_scan);
 
     std::ofstream csv;
     if (!csv_path.empty()) {
@@ -194,7 +196,7 @@ BenchmarkResult runHeadlessEpisode(
     Vec3 init_ee_pos = Vec3::Zero();
     bool init_recorded = false;
 
-    const double sim_duration = (mode == ControlMode::GRAVITY_COMP) ? 5.0 : 16.0;
+    const double sim_duration = (mode == ControlMode::GRAVITY_COMP) ? 5.0 : (enable_scan ? 20.0 : 16.0);
     while (d->time < sim_duration) {
         auto t0 = std::chrono::steady_clock::now();
         arm.update(m, d, state);
@@ -207,6 +209,10 @@ BenchmarkResult runHeadlessEpisode(
         Vec3 goal_surf(d->site_xpos[3 * target_site_id + 0],
                        d->site_xpos[3 * target_site_id + 1],
                        d->site_xpos[3 * target_site_id + 2]);
+        // 无头扫描验证模式：模拟相机扫到 pan~0.85 时锁定目标平台
+        if (enable_scan && fsm.state() == FSMState::SCAN_PLATFORM && state.q[0] > 0.82) {
+            fsm.notifyPlatformDetected(goal_surf);
+        }
 
         FSMOutput out = fsm.step(m->opt.timestep, d->time, arm, state, cube_pos, goal_surf, mode, verbose);
         arm.applyTorque(m, d, out.arm_tau, out.grip_tau);
@@ -431,6 +437,7 @@ int main(int argc, char** argv) {
     bool headless = false;
     bool benchmark = false;
     bool stress = false;
+    bool enable_scan_cli = false;
     std::string csv_path;
     std::string export_dir;
 
@@ -441,6 +448,8 @@ int main(int argc, char** argv) {
             benchmark = true;
         } else if (std::strcmp(argv[i], "--stress") == 0) {
             stress = true;
+        } else if (std::strcmp(argv[i], "--scan") == 0) {
+            enable_scan_cli = true;
         } else if (std::strcmp(argv[i], "--no-rrt") == 0) {
             g_use_rrt = false;
         } else if (std::strcmp(argv[i], "--no-vision") == 0) {
@@ -526,7 +535,7 @@ int main(int argc, char** argv) {
     }
 
     if (headless) {
-        BenchmarkResult res = runHeadlessEpisode(g_m, g_mode, g_use_rrt, csv_path, true);
+        BenchmarkResult res = runHeadlessEpisode(g_m, g_mode, g_use_rrt, csv_path, true, enable_scan_cli);
         std::cout << std::fixed << std::setprecision(4)
                   << "[Summary] mode=" << modeName(g_mode)
                   << " | rrt=" << (g_use_rrt ? "ON" : "OFF")
@@ -586,6 +595,7 @@ int main(int argc, char** argv) {
 
     EyeInHandVision vision;
     bool vision_ok = vision.init(g_m, &g_con, "wrist_cam", 160, 120);
+    fsm.setEnablePlatformScan(g_use_vision && vision_ok);
 
     g_cam.azimuth = 135;
     g_cam.elevation = -25;
@@ -608,10 +618,16 @@ int main(int argc, char** argv) {
 
     std::cout << "Controls:\n"
               << "  [1] QP-OSC  [2] Analytical OSC  [3] Pure PD  [4] Gravity Comp\n"
-              << "  [O] Toggle RRT-Connect Avoidance  [V] Toggle Eye-in-Hand Vision  [R] Reset  [ESC] Quit\n";
+              << "  [O] Toggle RRT-Connect Avoidance  [V] Toggle Active RGB-D Vision Scan  [R] Reset  [ESC] Quit\n";
 
-    VisionDetection last_det;
+    VisionDetection last_cube_det;
+    VisionDetection last_plat_det;
+    int plat_confirm_frames = 0;
+    Vec3 plat_pos_accum = Vec3::Zero();
+    bool plat_locked = false;
+
     Vec3 observed_cube(0.22, 0.0, 0.015);
+    Vec3 observed_goal_surf(0.15, -0.15, 0.010);
     FSMOutput last_out;
 
     while (!glfwWindowShouldClose(window)) {
@@ -622,29 +638,57 @@ int main(int argc, char** argv) {
             mj_forward(g_m, g_d);
             fsm.reset();
             fsm.setUseRRT(g_use_rrt);
-            last_det = VisionDetection();
+            fsm.setEnablePlatformScan(g_use_vision && vision_ok);
+            last_cube_det = VisionDetection();
+            last_plat_det = VisionDetection();
+            plat_confirm_frames = 0;
+            plat_pos_accum.setZero();
+            plat_locked = false;
         }
 
-        // 在主渲染线程 60 Hz 运行腕部相机离屏 RGB-D 视觉识别（仅在抓取前定位方块）
         Vec3 true_cube(g_d->xpos[3 * cube_id + 0], g_d->xpos[3 * cube_id + 1], g_d->xpos[3 * cube_id + 2]);
-        if (g_use_vision && vision_ok &&
-            (fsm.state() == FSMState::UNFOLD || fsm.state() == FSMState::PRE_GRASP)) {
-            VisionDetection det = vision.detectRedCube(g_m, g_d, &g_opt, &g_scn, &g_con);
-            if (det.detected) {
-                last_det = det;
-                observed_cube = det.world_pos;
+        Vec3 true_goal(g_d->site_xpos[3 * target_site_id + 0],
+                       g_d->site_xpos[3 * target_site_id + 1],
+                       g_d->site_xpos[3 * target_site_id + 2]);
+
+        // 在主渲染线程 60 Hz 运行腕部相机离屏 RGB-D 视觉识别（红方块 + 主动扫描绿平台）
+        if (g_use_vision && vision_ok) {
+            FSMState st = fsm.state();
+            if (st == FSMState::UNFOLD || st == FSMState::SCAN_PLATFORM ||
+                st == FSMState::SCAN_RETURN || st == FSMState::PRE_GRASP) {
+                SceneVisionResult vres = vision.detectScene(g_m, g_d, &g_opt, &g_scn, &g_con);
+                if (vres.red_cube.detected && (st == FSMState::UNFOLD || st == FSMState::SCAN_RETURN || st == FSMState::PRE_GRASP)) {
+                    last_cube_det = vres.red_cube;
+                    observed_cube = vres.red_cube.world_pos;
+                }
+                if (st == FSMState::SCAN_PLATFORM && !plat_locked && vres.green_platform.detected) {
+                    last_plat_det = vres.green_platform;
+                    plat_pos_accum += vres.green_platform.world_pos;
+                    ++plat_confirm_frames;
+                    // 连续 6 帧稳定观测到完整绿色平台后取均值锁定，立即结束扫描
+                    if (plat_confirm_frames >= 6) {
+                        observed_goal_surf = plat_pos_accum / static_cast<double>(plat_confirm_frames);
+                        plat_locked = true;
+                        fsm.notifyPlatformDetected(observed_goal_surf);
+                        double perr = (observed_goal_surf - true_goal).head<2>().norm() * 1000.0;
+                        std::cout << std::fixed << std::setprecision(4)
+                                  << "[Vision Scan] Green platform LOCKED at ("
+                                  << observed_goal_surf.x() << ", " << observed_goal_surf.y()
+                                  << ", " << observed_goal_surf.z() << ") | XY err vs GT = "
+                                  << std::setprecision(2) << perr << " mm\n";
+                    }
+                }
             }
-        } else if (!g_use_vision) {
+        } else {
             observed_cube = true_cube;
+            observed_goal_surf = true_goal;
         }
 
         mjtNum simstart = g_d->time;
         while (g_d->time - simstart < 1.0 / 60.0) {
             arm.update(g_m, g_d, state);
-            Vec3 goal_surf(g_d->site_xpos[3 * target_site_id + 0],
-                           g_d->site_xpos[3 * target_site_id + 1],
-                           g_d->site_xpos[3 * target_site_id + 2]);
-            last_out = fsm.step(g_m->opt.timestep, g_d->time, arm, state, observed_cube, goal_surf, g_mode, true);
+            last_out = fsm.step(g_m->opt.timestep, g_d->time, arm, state,
+                                observed_cube, observed_goal_surf, g_mode, true);
             arm.applyTorque(g_m, g_d, last_out.arm_tau, last_out.grip_tau);
             mj_step(g_m, g_d);
         }
@@ -663,10 +707,16 @@ int main(int argc, char** argv) {
         hud << std::fixed << std::setprecision(2)
             << "Ctrl [1/2/3/4]: " << modeName(g_mode) << "\n"
             << "RRT [O]: " << (fsm.useRRT() ? "ON" : "OFF (Line)")
-            << " | Vision [V]: " << (g_use_vision ? (last_det.detected ? "RGB-D LOCKED" : "RGB-D SEARCH") : "GroundTruth");
-        if (g_use_vision && last_det.detected) {
-            double vis_err_mm = (last_det.world_pos - true_cube).head<2>().norm() * 1000.0;
-            hud << " (err=" << vis_err_mm << "mm)";
+            << " | Vision [V]: " << (g_use_vision ? "Active RGB-D" : "GroundTruth");
+        if (g_use_vision) {
+            hud << " | Cube: " << (last_cube_det.detected ? "LOCK" : "SEARCH");
+            if (last_cube_det.detected) {
+                hud << "(" << ((last_cube_det.world_pos - true_cube).head<2>().norm() * 1000.0) << "mm)";
+            }
+            hud << " | Plat: " << (plat_locked ? "LOCK" : "SCAN");
+            if (plat_locked) {
+                hud << "(" << ((observed_goal_surf - true_goal).head<2>().norm() * 1000.0) << "mm)";
+            }
         }
         hud << "\nState: " << PickPlaceFSM::stateName(fsm.state())
             << " | PosErr: " << (last_out.telem.pos_err * 1000.0) << " mm"

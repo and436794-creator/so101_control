@@ -15,9 +15,9 @@ A modular, real-time **C++17 + Eigen3 + MuJoCo** planning, dynamics control, and
 - **Bidirectional RRT-Connect Obstacle Avoidance & Minimum-Jerk Trajectories** (`src/rrt_planner.cpp`, `include/trajectory.hpp`):
   - Joint-space RRT-Connect using MuJoCo's exact 3D collision engine (checking all links, wrist camera, and carried payload against obstacles with safety margins) + random **Shortcut** path smoothing (**1.5 ms** solve time, compressing 23 raw waypoints to 3).
   - Analytical **Quintic (Minimum-Jerk)** single- and multi-segment trajectories ensuring $C^2$-continuous position, velocity, and acceleration profiles.
-- **Sensorless Impedance Contact Detection & Eye-in-Hand RGB-D Perception** (`src/vision_detector.cpp`):
+- **Sensorless Impedance Contact Detection & Active Eye-in-Hand RGB-D Perception** (`src/vision_detector.cpp`):
   - Detects cube touchdown on the solid physical green platform via vertical impedance stall without F/T sensors.
-  - Offscreen MuJoCo RGB-D rendering from `wrist_cam` with color segmentation, OpenGL depth-buffer linearization, pinhole back-projection, and hand-eye extrinsic transform.
+  - Offscreen MuJoCo RGB-D rendering from `wrist_cam` with active workspace scanning (`SCAN_PLATFORM`), dual-target color segmentation (red cube + green platform), OpenGL depth-buffer linearization, pinhole back-projection, and hand-eye extrinsic transform.
 
 ---
 
@@ -32,7 +32,7 @@ so101_control/
 │   ├── trajectory.hpp       # Quintic (Minimum-Jerk) & MultiSegmentQuintic trajectory generators
 │   ├── rrt_planner.hpp      # Bidirectional RRT-Connect + MuJoCo collision checker + Shortcut smoother
 │   ├── vision_detector.hpp  # Eye-in-Hand wrist_cam offscreen RGB-D segmentation & 3D back-projection
-│   └── pick_place_fsm.hpp   # Full-stack task FSM (Stowed -> Unfold -> Grasp -> RRT Avoid -> Place)
+│   └── pick_place_fsm.hpp   # Full-stack task FSM (Stowed -> Unfold -> Scan -> Grasp -> RRT Avoid -> Place)
 ├── src/                     # Modular C++17 implementations & GUI/Benchmark entry point
 ├── model/                   # Pure torque & position XML models with solid platform & obstacle wall
 ├── scripts/plot_results.py  # Automated benchmark visualization script
