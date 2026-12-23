@@ -1,10 +1,20 @@
-# SO-101 Full-Stack C++ Robotics Planning & Control Framework (MuJoCo)
+# SO-101 Full-Stack C++ Robotics Control & Real-Hardware Sim2Real Framework
 
-A modular, real-time **C++17 + Eigen3 + MuJoCo** planning, dynamics control, and eye-in-hand perception framework for the 6-DoF **SO-101** manipulator. Built from scratch with **zero external optimization dependencies** and **zero heap allocations inside the 500 Hz control loop**.
+A modular, real-time **C++17 + Eigen3 + MuJoCo + OpenCV** planning, dynamics control, and **Sim2Real physical deployment** framework for the 6-DoF **SO-101** manipulator. Runs both **500 Hz pure-torque dynamics control in MuJoCo** (ADMM QP-OSC + RRT-Connect + Eye-in-Hand RGB-D) and **50 Hz real-hardware closed-loop dual-camera visual servoing** on a physical SO-101 robot arm via a zero-dependency POSIX C++17 Feetech STS3215 bus driver.
 
 ---
 
 ## Key Highlights
+
+### Real-Hardware Sim2Real Deployment (`build/so101_real`)
+- **Native POSIX C++17 Feetech STS3215 1 Mbps Driver** (`include/feetech_bus.hpp`, `src/feetech_bus.cpp`): Zero-dependency Linux `termios` half-duplex serial driver with atomic `SYNC_WRITE`, zero-jump torque activation, servo speed/acceleration/torque limits, and instant `Space`/`ESC` hardware E-STOP.
+- **50 Hz MuJoCo 3D Digital Twin & Dual-Camera PiP** (`src/real_main.cpp`, `model/scene_real.xml`): Real-time 1:1 6-joint encoder sync into MuJoCo + dual multithreaded V4L2 MJPG camera capture (`Eye-to-Hand` global overhead + `Eye-in-Hand` wrist camera) rendered via non-blocking OpenGL 2D PiP textures with USB auto-reconnect.
+- **Coarse-to-Fine Dual-Camera Pick-and-Place (`< 2 mm` Closed-Loop Accuracy)**:
+  1. **Eye-to-Hand Global Homography (`[N]`)**: 4-point zero-ruler calibration (`0.0 mm` reprojection error, `0.3 mm` repeatability) with inverse-homography AR projection of the user-taught **`DROP ZONE`** (`[D]`) directly onto the live overhead camera feed.
+  2. **Online Self-Calibrating Eye-in-Hand IBVS (`[A]` -> `[V]`)**: 5-second automatic probing (`±15 mm` radial/tangential at wrist-limit-safe `z = 0.075 m`) to measure the exact $2\times 2$ Image Jacobian $J$ and inverse $K_{\text{ibvs}} = J^{-1}$ in the SO(2)-invariant polar gripper frame. **Discrete Look-and-Move IBVS** ($\Delta p = -0.75\,J^{-1} e_{uv}$) converges below `< 9 px` (`< 2 mm`), completely eliminating Sim2Real kinematic mismatch, servo gear backlash, and 3D perspective parallax.
+  3. **Collision-Free Joint-Space RRT-Connect Transport**: Smoothly plans and executes $C^2$ Minimum-Jerk Quintic trajectories from any desktop cube position to the custom `DROP ZONE`.
+
+### Simulation Pure-Torque Dynamics & Planning Stack (`build/so101_test`)
 
 - **Pure Torque-Controlled Multi-Body Dynamics** (`model/so101_torque.xml`): Replaced default position servos with torque-limited `<motor>` actuators (`±3.35 N·m`), extracting exact inertia $M(q)$, Coriolis/gravity/damping bias $h(q,\dot{q}) = \text{qfrc\_bias} - \text{qfrc\_passive}$, geometric Jacobian $J$, and $\dot{J}\dot{q}$ at 500 Hz.
 - **Constrained Acceleration-Level QP-OSC** (`include/qp_solver.hpp`, `src/controllers.cpp`):
@@ -27,14 +37,19 @@ A modular, real-time **C++17 + Eigen3 + MuJoCo** planning, dynamics control, and
 so101_control/
 ├── include/
 │   ├── arm_model.hpp        # Zero-alloc MuJoCo kinematics & dynamics extractor (M, h, J, Jdot*qd)
+│   ├── feetech_bus.hpp      # Native POSIX C++17 Feetech STS3215 1 Mbps serial bus driver & calibration I/O
 │   ├── qp_solver.hpp        # Fixed-size Eigen3 ADMM QP solver (warm-started, OSQP algorithm)
 │   ├── controllers.hpp      # QP-OSC, Khatib OSC, Joint CTC, Gravity Comp, Pure PD, Gripper Impedance
 │   ├── trajectory.hpp       # Quintic (Minimum-Jerk) & MultiSegmentQuintic trajectory generators
 │   ├── rrt_planner.hpp      # Bidirectional RRT-Connect + MuJoCo collision checker + Shortcut smoother
 │   ├── vision_detector.hpp  # Eye-in-Hand wrist_cam offscreen RGB-D segmentation & 3D back-projection
 │   └── pick_place_fsm.hpp   # Full-stack task FSM (Stowed -> Unfold -> Scan -> Grasp -> RRT Avoid -> Place)
-├── src/                     # Modular C++17 implementations & GUI/Benchmark entry point
-├── model/                   # Pure torque & position XML models with solid platform & obstacle wall
+├── src/
+│   ├── main.cpp             # MuJoCo 500 Hz pure-torque simulation GUI & benchmark runner (so101_test)
+│   ├── real_main.cpp        # Real SO-101 50 Hz digital twin, dual-cam Homography + Auto-IBVS + RRT (so101_real)
+│   └── feetech_bus.cpp      # Low-level STS3215 packet protocol & calibration persistence
+├── config/real_calib.txt    # Persisted real-arm zero offsets, 4-pt Homography, 2x2 IBVS Jacobian & Drop Zone
+├── model/                   # Pure torque XML, obstacle scene & clean real-desk digital twin (scene_real.xml)
 ├── scripts/plot_results.py  # Automated benchmark visualization script
 └── docs/                    # Exported benchmark CSV logs & comparison plots
 ```
@@ -72,15 +87,31 @@ so101_control/
 ## Build & Run
 
 ### Dependencies
-- CMake $\ge$ 3.16, C++17 compiler (`g++`), Eigen3 ($\ge$ 3.3), GLFW3, OpenGL, MuJoCo 4.2.0 (`~/mujoco-4.2.0`).
+- CMake $\ge$ 3.16, C++17 compiler (`g++`), Eigen3 ($\ge$ 3.3), GLFW3, OpenGL, MuJoCo 4.2.0 (`~/mujoco-4.2.0`), and OpenCV ($\ge$ 4.2, for `so101_real`).
 - Place the official SO-101 STL mesh assets under `model/assets/` (excluded from Git via `.gitignore` to keep the repository lightweight).
 
-### Build
+### Build Both Simulation & Real-Hardware Binaries
 ```bash
 cmake -B build && cmake --build build -j4
 ```
 
-### Run Interactive Visualization (with Wrist Cam PiP & 3D Planned Path)
+### 1. Run Real Physical SO-101 Hardware Stack (`so101_real`)
+```bash
+sudo chmod 666 /dev/ttyACM0   # First-time serial permission
+./build/so101_real            # Auto-detects wrist camera (2M) & global overhead camera
+```
+**Real-Hardware Workflow & Controls**:
+- **Startup Safety**: Always starts in **Shadow Mode (Torque OFF)** for safe 1:1 digital-twin sync verification.
+- `N` (×4 in Shadow Mode): Zero-ruler 4-point Global Homography calibration (`H_g2w`, auto-saved).
+- `D`: Teach custom desktop **`DROP ZONE`** at current gripper pose (auto-saved & projected onto global camera video).
+- `T`: Toggle safe servo torque ON/OFF (zero-jump initialization).
+- `A` (with open jaws straddling cube, Torque ON): 5-second **Auto-IBVS 2×2 Image Jacobian Calibration** (`K_ibvs`, auto-saved).
+- `V`: Execute full **Global Coarse Approach -> Wrist IBVS `< 2 mm` Lock -> Grasp -> RRT-Connect Carry -> Drop**.
+- `H` / `O` / `C`: Smooth Scan Home / Open Gripper / Close Gripper.
+- `↑ ↓ ← →` / `U J`: Live `±3 mm` XY trim / `±5 mm` height trim (`S` to save).
+- `Space` / `ESC`: **INSTANT Hardware E-STOP** (disables all 6 servo torques immediately).
+
+### 2. Run MuJoCo 500 Hz Pure-Torque Simulation (`so101_test`)
 ```bash
 ./build/so101_test
 ```
