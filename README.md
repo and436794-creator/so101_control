@@ -4,6 +4,18 @@ A modular, real-time **C++17 + Eigen3 + MuJoCo + OpenCV** planning, dynamics con
 
 ---
 
+## Real-Hardware Sim2Real Demo (2 Consecutive Trials)
+
+<p align="center">
+  <img src="docs/images/real_so101_demo.gif" alt="SO-101 Real Hardware Dual-Camera IBVS Pick-and-Place" width="760"/>
+</p>
+
+![SO-101 Real Hardware 3-Stage Storyboard](docs/images/real_so101_strip.jpg)
+
+> **Live Hardware Pipeline (`./build/so101_real`)**: Eye-to-Hand Global Homography (`0.0 mm` reproj err) $\rightarrow$ Eye-in-Hand Wrist Auto-Jacobian Closed-Loop IBVS (`< 9 px / < 2 mm` convergence) $\rightarrow$ Dead-Center Grasp $\rightarrow$ Joint-Space RRT-Connect Carry $\rightarrow$ User-Taught Drop Pad.
+
+---
+
 ## Key Highlights
 
 ### Real-Hardware Sim2Real Deployment (`build/so101_real`)
